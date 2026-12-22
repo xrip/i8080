@@ -3,171 +3,154 @@
 
 #include <stdint.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "i8080.h requires a little-endian target"
+#endif
+
 /* ----------------------------------------------------------------
- * Intel 8080 CPU state
+ * Optional compile-time hooks (define before #include "i8080.h")
+ * ---------------------------------------------------------------- */
+
+#ifndef I8080_CYCLES_T
+#define I8080_CYCLES_T uint32_t
+#endif
+
+#ifndef I8080_RUN_ATTR
+#define I8080_RUN_ATTR static inline
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define I8080_UNREACHABLE() __builtin_unreachable()
+#else
+#define I8080_UNREACHABLE() ((void)0)
+#endif
+
+/* ----------------------------------------------------------------
+ * Intel 8080 flag bits (PSW format: S Z 0 AC 0 P 1 CY)
+ * ---------------------------------------------------------------- */
+
+#define I8080_FLAG_S    0x80u
+#define I8080_FLAG_Z    0x40u
+#define I8080_FLAG_AC   0x10u
+#define I8080_FLAG_P    0x04u
+#define I8080_FLAG_1    0x02u
+#define I8080_FLAG_CY   0x01u
+#define I8080_FLAG_MASK 0xD5u
+
+/* ----------------------------------------------------------------
+ * Intel 8080 CPU state (20 bytes on ARMv6-M)
+ *
+ * Little-endian pairs place r[0..7] as C, B, E, D, L, H, A, F.
+ * That layout maps 8080 3-bit register codes (0..5, 7) to r[reg ^ 1]
+ * without a switch or branch.
  * ---------------------------------------------------------------- */
 
 typedef struct i8080 {
-    uint16_t pc, sp;
+    union {
+        struct {
+            union { struct { uint8_t c, b; }; uint16_t bc; };
+            union { struct { uint8_t e, d; }; uint16_t de; };
+            union { struct { uint8_t l, h; }; uint16_t hl; };
+            uint8_t a;
+            uint8_t f;
+        };
+        uint8_t  r[8];
+        uint16_t rp[3]; /* 0=BC, 1=DE, 2=HL */
+    };
 
-    uint8_t a, b, c, d, e, h, l;
+    uint16_t sp;
+    uint16_t pc;
 
-    struct {
-        uint8_t z, s, p, cy, ac;
-    } flags;
+    uint8_t interrupt_enabled;
+    uint8_t halted;
 
-    uint8_t interrupt_enabled; /* interrupt enable */
-    uint8_t halted; /* HLT state */
-
-    uint64_t cycles;
+    I8080_CYCLES_T cycles;
 } i8080_t;
 
 /* ----------------------------------------------------------------
- * Memory / I/O callbacks (host must implement)
+ * Memory and I/O callbacks (override macros for inline fast-path)
  * ---------------------------------------------------------------- */
 
+#ifndef I8080_MEM_READ8
 uint8_t i8080_mem_read8(i8080_t *cpu, uint16_t address);
+#define I8080_MEM_READ8(cpu, addr) i8080_mem_read8((cpu), (addr))
+#endif
 
+#ifndef I8080_MEM_WRITE8
 void i8080_mem_write8(i8080_t *cpu, uint16_t address, uint8_t value);
+#define I8080_MEM_WRITE8(cpu, addr, val) i8080_mem_write8((cpu), (addr), (val))
+#endif
 
+#ifndef I8080_IO_READ8
 uint8_t i8080_io_read8(i8080_t *cpu, uint8_t port);
+#define I8080_IO_READ8(cpu, port) i8080_io_read8((cpu), (port))
+#endif
 
+#ifndef I8080_IO_WRITE8
 void i8080_io_write8(i8080_t *cpu, uint8_t port, uint8_t value);
+#define I8080_IO_WRITE8(cpu, port, val) i8080_io_write8((cpu), (port), (val))
+#endif
 
 /* ----------------------------------------------------------------
- * Register and flag helpers
+ * Precomputed S, Z, P flags plus fixed bit 1 (0x02)
  * ---------------------------------------------------------------- */
 
-static inline uint16_t i8080_hl(const i8080_t *cpu) {
-    return (uint16_t) (((uint16_t) cpu->h << 8) | cpu->l);
-}
+static const uint8_t i8080_szp[256] = {
+    0x46,0x02,0x02,0x06,0x02,0x06,0x06,0x02,0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,
+    0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,0x06,0x02,0x02,0x06,0x02,0x06,0x06,0x02,
+    0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,0x06,0x02,0x02,0x06,0x02,0x06,0x06,0x02,
+    0x06,0x02,0x02,0x06,0x02,0x06,0x06,0x02,0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,
+    0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,0x06,0x02,0x02,0x06,0x02,0x06,0x06,0x02,
+    0x06,0x02,0x02,0x06,0x02,0x06,0x06,0x02,0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,
+    0x06,0x02,0x02,0x06,0x02,0x06,0x06,0x02,0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,
+    0x02,0x06,0x06,0x02,0x06,0x02,0x02,0x06,0x06,0x02,0x02,0x06,0x02,0x06,0x06,0x02,
+    0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,
+    0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,
+    0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,
+    0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,
+    0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,
+    0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,
+    0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,
+    0x86,0x82,0x82,0x86,0x82,0x86,0x86,0x82,0x82,0x86,0x86,0x82,0x86,0x82,0x82,0x86,
+};
 
-static inline uint8_t i8080_parity_even(uint8_t value) {
-    value ^= value >> 4;
-    value &= 0x0f;
-    return (uint8_t) (((0x6996u >> value) & 1u) ^ 1u);
-}
-
-static inline void i8080_set_zsp(i8080_t *cpu, const uint8_t value) {
-    cpu->flags.z = (value == 0);
-    cpu->flags.s = (value >> 7) & 1u;
-    cpu->flags.p = i8080_parity_even(value);
-}
-
-static inline uint8_t i8080_get_reg(const i8080_t *cpu, const uint8_t reg) {
-    switch (reg & 7) {
-        case 0: return cpu->b;
-        case 1: return cpu->c;
-        case 2: return cpu->d;
-        case 3: return cpu->e;
-        case 4: return cpu->h;
-        case 5: return cpu->l;
-        case 7: return cpu->a;
-    }
-    return 0;
-}
-
-static inline void i8080_set_reg(i8080_t *cpu, const uint8_t reg, const uint8_t value) {
-    switch (reg & 7) {
-        case 0: cpu->b = value;
-            break;
-        case 1: cpu->c = value;
-            break;
-        case 2: cpu->d = value;
-            break;
-        case 3: cpu->e = value;
-            break;
-        case 4: cpu->h = value;
-            break;
-        case 5: cpu->l = value;
-            break;
-        case 7: cpu->a = value;
-            break;
-    }
-}
-
-static inline uint16_t i8080_get_reg16(const i8080_t *cpu, const uint8_t register_pair) {
-    switch (register_pair & 3) {
-        case 0: return (uint16_t)(((uint16_t)cpu->b << 8) | cpu->c); /* BC */
-        case 1: return (uint16_t)(((uint16_t)cpu->d << 8) | cpu->e); /* DE */
-        case 2: return (uint16_t)(((uint16_t)cpu->h << 8) | cpu->l); /* HL */
-        case 3: return cpu->sp;                                      /* SP */
-    }
-    return 0;
-}
-
-static inline void i8080_set_reg16(i8080_t *cpu, const uint8_t register_pair, const uint16_t value) {
-    switch (register_pair & 3) {
-        case 0: cpu->b = (uint8_t)(value >> 8); cpu->c = (uint8_t)value; break; /* BC */
-        case 1: cpu->d = (uint8_t)(value >> 8); cpu->e = (uint8_t)value; break; /* DE */
-        case 2: cpu->h = (uint8_t)(value >> 8); cpu->l = (uint8_t)value; break; /* HL */
-        case 3: cpu->sp = value; break;                                    /* SP */
-    }
-}
+static const uint8_t i8080_cond_mask[4] = {
+    I8080_FLAG_Z, I8080_FLAG_CY, I8080_FLAG_P, I8080_FLAG_S
+};
 
 /* ----------------------------------------------------------------
- * Stack and immediate-value helpers
+ * Stack, immediate, condition, and interrupt helpers
  * ---------------------------------------------------------------- */
 
 static inline void i8080_push16(i8080_t *cpu, const uint16_t value) {
-    i8080_mem_write8(cpu, --cpu->sp, (uint8_t)(value >> 8));
-    i8080_mem_write8(cpu, --cpu->sp, (uint8_t)value);
+    const uint16_t sp = cpu->sp;
+    I8080_MEM_WRITE8(cpu, (uint16_t)(sp - 1u), (uint8_t)(value >> 8));
+    I8080_MEM_WRITE8(cpu, (uint16_t)(sp - 2u), (uint8_t)value);
+    cpu->sp = (uint16_t)(sp - 2u);
 }
 
 static inline uint16_t i8080_pop16(i8080_t *cpu) {
-    const uint8_t lo = i8080_mem_read8(cpu, cpu->sp++);
-    const uint8_t hi = i8080_mem_read8(cpu, cpu->sp++);
+    const uint16_t sp = cpu->sp;
+    const uint8_t lo = I8080_MEM_READ8(cpu, sp);
+    const uint8_t hi = I8080_MEM_READ8(cpu, (uint16_t)(sp + 1u));
+    cpu->sp = (uint16_t)(sp + 2u);
     return (uint16_t)(((uint16_t)hi << 8) | lo);
 }
 
-static inline uint16_t i8080_read16_imm(i8080_t *cpu) {
-    const uint8_t lo = i8080_mem_read8(cpu, cpu->pc++);
-    const uint8_t hi = i8080_mem_read8(cpu, cpu->pc++);
+static inline uint16_t i8080_read16_imm(i8080_t *cpu, uint16_t *pc) {
+    (void)cpu;
+    const uint16_t addr = *pc;
+    const uint8_t lo = I8080_MEM_READ8(cpu, addr);
+    const uint8_t hi = I8080_MEM_READ8(cpu, (uint16_t)(addr + 1u));
+    *pc = (uint16_t)(addr + 2u);
     return (uint16_t)(((uint16_t)hi << 8) | lo);
 }
 
-
-/* ----------------------------------------------------------------
- * PSW and stack register-pair helpers
- * ---------------------------------------------------------------- */
-
-static inline uint8_t i8080_pack_flags(const i8080_t *cpu) {
-    return (uint8_t)(
-        0x02 |
-        (cpu->flags.s  ? 0x80 : 0) |
-        (cpu->flags.z  ? 0x40 : 0) |
-        (cpu->flags.ac ? 0x10 : 0) |
-        (cpu->flags.p  ? 0x04 : 0) |
-        (cpu->flags.cy ? 0x01 : 0)
-    );
+static inline int i8080_cond(const i8080_t *cpu, const uint32_t opcode) {
+    const uint32_t flag_set = (cpu->f & i8080_cond_mask[(opcode >> 4) & 3u]) != 0u;
+    return flag_set == ((opcode >> 3) & 1u);
 }
-
-static inline void i8080_unpack_flags(i8080_t *cpu, const uint8_t flags) {
-    cpu->flags.s  = (flags >> 7) & 1u;
-    cpu->flags.z  = (flags >> 6) & 1u;
-    cpu->flags.ac = (flags >> 4) & 1u;
-    cpu->flags.p  = (flags >> 2) & 1u;
-    cpu->flags.cy = flags & 1u;
-}
-
-static inline uint16_t i8080_get_rp_stack(const i8080_t *cpu, const uint8_t rp) {
-    return ((rp & 3) == 3)
-        ? (uint16_t)(((uint16_t)cpu->a << 8) | i8080_pack_flags(cpu))
-        : i8080_get_reg16(cpu, rp);
-}
-
-static inline void i8080_set_rp_stack(i8080_t *cpu, const uint8_t rp, const uint16_t value) {
-    if ((rp & 3) == 3) {
-        cpu->a = (uint8_t)(value >> 8);
-        i8080_unpack_flags(cpu, (uint8_t)value);
-    } else {
-        i8080_set_reg16(cpu, rp, value);
-    }
-}
-
-/* ----------------------------------------------------------------
- * Interrupt helper
- * ---------------------------------------------------------------- */
 
 static inline void i8080_interrupt(i8080_t *cpu, const uint8_t rst_opcode) {
     if (!cpu->interrupt_enabled) {
@@ -178,585 +161,514 @@ static inline void i8080_interrupt(i8080_t *cpu, const uint8_t rst_opcode) {
     cpu->halted = 0;
 
     i8080_push16(cpu, cpu->pc);
-    cpu->pc = (uint16_t)((rst_opcode & 0x38u));
+    cpu->pc = (uint16_t)(rst_opcode & 0x38u);
 }
 
 /* ----------------------------------------------------------------
- * Opcode implementation helpers
+ * ALU helpers
  * ---------------------------------------------------------------- */
 
-static inline void i8080_ADD(i8080_t *cpu, const uint8_t value) {
-    const uint8_t a = cpu->a;
-    const uint16_t r = (uint16_t) a + value;
+static inline void i8080_alu(i8080_t *cpu, const uint32_t op, const uint8_t value) {
+    const uint32_t a = cpu->a;
+    uint32_t r;
 
-    cpu->a = (uint8_t) r;
-
-    cpu->flags.cy = (r > 0xff);
-    cpu->flags.ac = (((a & 0x0f) + (value & 0x0f)) > 0x0f);
-
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_SUB(i8080_t *cpu, const uint8_t value) {
-    const uint8_t a = cpu->a;
-    const uint16_t r = (uint16_t) a - value;
-
-    cpu->a = (uint8_t) r;
-
-    cpu->flags.cy = (a < value);
-    cpu->flags.ac = ((a & 0x0f) >= (value & 0x0f));
-
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_ADC(i8080_t *cpu, const uint8_t value) {
-    const uint8_t a = cpu->a;
-    const uint8_t cy = cpu->flags.cy & 1u;
-    const uint16_t r = (uint16_t) a + value + cy;
-
-    cpu->a = (uint8_t) r;
-
-    cpu->flags.cy = (r > 0xff);
-    cpu->flags.ac = (((a & 0x0f) + (value & 0x0f) + cy) > 0x0f);
-
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_SBB(i8080_t *cpu, const uint8_t value) {
-    const uint8_t a = cpu->a;
-    const uint8_t cy = cpu->flags.cy & 1u;
-    const uint16_t sub = (uint16_t) value + cy;
-    const uint16_t r = (uint16_t) a - sub;
-
-    cpu->a = (uint8_t) r;
-
-    cpu->flags.cy = ((uint16_t) a < sub);
-    cpu->flags.ac = ((a & 0x0f) >= ((value & 0x0f) + cy));
-
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_ANA(i8080_t *cpu, const uint8_t value) {
-    cpu->flags.ac = (cpu->a | value) >> 3 & 1u;
-    cpu->a = (uint8_t) (cpu->a & value);
-
-    cpu->flags.cy = 0;
-
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_XRA(i8080_t *cpu, const uint8_t value) {
-    cpu->a = (uint8_t) (cpu->a ^ value);
-
-    cpu->flags.cy = 0;
-    cpu->flags.ac = 0;
-
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_ORA(i8080_t *cpu, const uint8_t value) {
-    cpu->a = (uint8_t) (cpu->a | value);
-
-    cpu->flags.cy = 0;
-    cpu->flags.ac = 0;
-
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_CMP(i8080_t *cpu, const uint8_t value) {
-    const uint8_t a = cpu->a;
-    const uint8_t r = (uint8_t) (a - value);
-
-    cpu->flags.cy = (a < value);
-    cpu->flags.ac = ((a & 0x0f) >= (value & 0x0f));
-
-    i8080_set_zsp(cpu, r);
-}
-
-static inline void i8080_RST(i8080_t *cpu, const uint8_t n) {
-    i8080_push16(cpu, cpu->pc);
-    cpu->pc = (uint16_t)((n & 7u) * 8u);
-}
-
-static inline void i8080_alu(i8080_t *cpu, uint8_t op, uint8_t value) {
-    switch (op & 7) {
-        case 0: i8080_ADD(cpu, value); break;
-        case 1: i8080_ADC(cpu, value); break;
-        case 2: i8080_SUB(cpu, value); break;
-        case 3: i8080_SBB(cpu, value); break;
-        case 4: i8080_ANA(cpu, value); break;
-        case 5: i8080_XRA(cpu, value); break;
-        case 6: i8080_ORA(cpu, value); break;
-        case 7: i8080_CMP(cpu, value); break;
+    switch (op & 7u) {
+        case 0: /* ADD */
+            r = a + value;
+            cpu->a = (uint8_t)r;
+            cpu->f = (uint8_t)(i8080_szp[(uint8_t)r] | ((a ^ value ^ r) & I8080_FLAG_AC) | (r >> 8));
+            break;
+        case 1: /* ADC */
+            r = a + value + (cpu->f & I8080_FLAG_CY);
+            cpu->a = (uint8_t)r;
+            cpu->f = (uint8_t)(i8080_szp[(uint8_t)r] | ((a ^ value ^ r) & I8080_FLAG_AC) | (r >> 8));
+            break;
+        case 2: /* SUB */
+            r = a - value;
+            cpu->a = (uint8_t)r;
+            cpu->f = (uint8_t)(i8080_szp[(uint8_t)r] | (~(a ^ value ^ r) & I8080_FLAG_AC) | (r >> 31));
+            break;
+        case 3: /* SBB */
+            r = a - value - (cpu->f & I8080_FLAG_CY);
+            cpu->a = (uint8_t)r;
+            cpu->f = (uint8_t)(i8080_szp[(uint8_t)r] | (~(a ^ value ^ r) & I8080_FLAG_AC) | (r >> 31));
+            break;
+        case 4: /* ANA */
+            r = a & value;
+            cpu->a = (uint8_t)r;
+            cpu->f = (uint8_t)(i8080_szp[r] | (((a | value) << 1) & I8080_FLAG_AC));
+            break;
+        case 5: /* XRA */
+            r = a ^ value;
+            cpu->a = (uint8_t)r;
+            cpu->f = i8080_szp[r];
+            break;
+        case 6: /* ORA */
+            r = a | value;
+            cpu->a = (uint8_t)r;
+            cpu->f = i8080_szp[r];
+            break;
+        case 7: /* CMP */
+            r = a - value;
+            cpu->f = (uint8_t)(i8080_szp[(uint8_t)r] | (~(a ^ value ^ r) & I8080_FLAG_AC) | (r >> 31));
+            break;
+        default:
+            I8080_UNREACHABLE();
     }
-}
-
-static inline uint8_t i8080_INR(i8080_t *cpu, uint8_t old) {
-    const uint8_t value = old + 1;
-    cpu->flags.ac = (((old & 0x0f) + 1) > 0x0f);
-    i8080_set_zsp(cpu, value);
-    return value;
-}
-
-static inline uint8_t i8080_DCR(i8080_t *cpu, uint8_t old) {
-    const uint8_t value = old - 1;
-    cpu->flags.ac = ((old & 0x0f) != 0);
-    i8080_set_zsp(cpu, value);
-    return value;
-}
-
-static inline void i8080_RLC(i8080_t *cpu) {
-    const uint8_t cy = cpu->a >> 7;
-    cpu->a = (uint8_t)((cpu->a << 1) | cy);
-    cpu->flags.cy = cy;
-}
-
-static inline void i8080_RRC(i8080_t *cpu) {
-    const uint8_t cy = cpu->a & 1u;
-    cpu->a = (uint8_t)((cpu->a >> 1) | (cy << 7));
-    cpu->flags.cy = cy;
-}
-
-static inline void i8080_RAL(i8080_t *cpu) {
-    const uint8_t new_cy = cpu->a >> 7;
-    cpu->a = (uint8_t)((cpu->a << 1) | cpu->flags.cy);
-    cpu->flags.cy = new_cy;
-}
-
-static inline void i8080_RAR(i8080_t *cpu) {
-    const uint8_t new_cy = cpu->a & 1u;
-    cpu->a = (uint8_t)((cpu->a >> 1) | (cpu->flags.cy << 7));
-    cpu->flags.cy = new_cy;
 }
 
 static inline void i8080_DAA(i8080_t *cpu) {
     const uint8_t a = cpu->a;
-    const uint8_t cy = cpu->flags.cy;
-
+    const uint8_t f = cpu->f;
     uint8_t da = 0;
-    uint8_t new_cy = cy;
+    uint8_t cy = f & I8080_FLAG_CY;
 
-    if (cpu->flags.ac || (a & 0x0f) > 9)
-        da = 0x06;
-
-    if (cy || a > 0x99) {
-        da |= 0x60;
-        new_cy = 1;
+    if ((f & I8080_FLAG_AC) || (a & 0x0fu) > 9u) {
+        da = 0x06u;
+    }
+    if (cy || a > 0x99u) {
+        da |= 0x60u;
+        cy = I8080_FLAG_CY;
     }
 
-    cpu->a = (uint8_t)(a + da);
-    cpu->flags.cy = new_cy;
-    cpu->flags.ac = (((a & 0x0f) + (da & 0x0f)) > 0x0f);
-    i8080_set_zsp(cpu, cpu->a);
-}
-
-static inline void i8080_DAD(i8080_t *cpu, const uint16_t value) {
-    const uint32_t r = (uint32_t)i8080_hl(cpu) + value;
-    cpu->h = (uint8_t)(r >> 8);
-    cpu->l = (uint8_t)r;
-    cpu->flags.cy = (r > 0xffffu);
-}
-
-static inline uint8_t i8080_read_r8(i8080_t *cpu, const uint8_t r) {
-    return (r == 6) ? i8080_mem_read8(cpu, i8080_hl(cpu)) : i8080_get_reg(cpu, r);
-}
-
-static inline void i8080_write_r8(i8080_t *cpu, const uint8_t r, const uint8_t value) {
-    if (r == 6) {
-        i8080_mem_write8(cpu, i8080_hl(cpu), value);
-    } else {
-        i8080_set_reg(cpu, r, value);
-    }
-}
-
-static inline int i8080_cond(const i8080_t *cpu, const uint8_t opcode) {
-    switch ((opcode >> 3) & 7) {
-        case 0: return !cpu->flags.z;  /* NZ */
-        case 1: return  cpu->flags.z;  /* Z  */
-        case 2: return !cpu->flags.cy; /* NC */
-        case 3: return  cpu->flags.cy; /* C  */
-        case 4: return !cpu->flags.p;  /* PO */
-        case 5: return  cpu->flags.p;  /* PE */
-        case 6: return !cpu->flags.s;  /* P  */
-        case 7: return  cpu->flags.s;  /* M  */
-    }
-    return 0;
+    const uint8_t r = (uint8_t)(a + da);
+    cpu->a = r;
+    cpu->f = (uint8_t)(i8080_szp[r] | ((a ^ da ^ r) & I8080_FLAG_AC) | cy);
 }
 
 /* ----------------------------------------------------------------
  * Opcode dispatch and execution loop
+ *
+ * Countdown cycles and local pc keep pc in a register on Cortex-M0+
+ * with zero stack spills. Dedicated M and SP cases remove runtime
+ * r==6 and rp==3 checks while keeping standard switch readability.
  * ---------------------------------------------------------------- */
 
-static inline int i8080_run(i8080_t *cpu, const int max_cycles) {
-    int cycles = 0;
+I8080_RUN_ATTR int i8080_run(i8080_t *cpu, const int max_cycles) {
+    if (cpu->halted || max_cycles <= 0) {
+        return 0;
+    }
 
-    while (cycles < max_cycles) {
-        const uint8_t opcode = i8080_mem_read8(cpu, cpu->pc++);
+    int cycles = max_cycles;
+    uint16_t pc = cpu->pc;
+
+    do {
+        const uint32_t opcode = I8080_MEM_READ8(cpu, pc++);
 
         switch (opcode) {
-            case 0x00: /* NOP */
-            case 0x08: case 0x10: case 0x18: /* illegal NOP */
+            case 0x00: case 0x08: case 0x10: case 0x18: /* NOP (+ illegal) */
             case 0x20: case 0x28: case 0x30: case 0x38:
-                cycles += 4;
+                cycles -= 4;
                 break;
 
-            case 0x02: /* STAX B */
-            case 0x12: /* STAX D */
+            /* ---- 16-bit loads, inc, dec, add (SP split out) ---- */
+
+            case 0x01: case 0x11: case 0x21: /* LXI B/D/H, d16 */
+                cpu->rp[(opcode >> 4) & 3u] = i8080_read16_imm(cpu, &pc);
+                cycles -= 10;
+                break;
+
+            case 0x31: /* LXI SP, d16 */
+                cpu->sp = i8080_read16_imm(cpu, &pc);
+                cycles -= 10;
+                break;
+
+            case 0x02: case 0x12: /* STAX B / D */
+                I8080_MEM_WRITE8(cpu, cpu->rp[(opcode >> 4) & 1u], cpu->a);
+                cycles -= 7;
+                break;
+
+            case 0x0a: case 0x1a: /* LDAX B / D */
+                cpu->a = I8080_MEM_READ8(cpu, cpu->rp[(opcode >> 4) & 1u]);
+                cycles -= 7;
+                break;
+
+            case 0x03: case 0x13: case 0x23: /* INX B/D/H */
+                cpu->rp[(opcode >> 4) & 3u]++;
+                cycles -= 5;
+                break;
+
+            case 0x33: /* INX SP */
+                cpu->sp++;
+                cycles -= 5;
+                break;
+
+            case 0x0b: case 0x1b: case 0x2b: /* DCX B/D/H */
+                cpu->rp[(opcode >> 4) & 3u]--;
+                cycles -= 5;
+                break;
+
+            case 0x3b: /* DCX SP */
+                cpu->sp--;
+                cycles -= 5;
+                break;
+
+            case 0x09: case 0x19: case 0x29: /* DAD B/D/H */
             {
-                const uint8_t rp = (opcode >> 4) & 1;
-                i8080_mem_write8(cpu, i8080_get_reg16(cpu, rp), cpu->a);
-                cycles += 7;
+                const uint32_t r = (uint32_t)cpu->hl + cpu->rp[(opcode >> 4) & 3u];
+                cpu->hl = (uint16_t)r;
+                cpu->f = (uint8_t)((cpu->f & ~I8080_FLAG_CY) | (r >> 16));
+                cycles -= 10;
                 break;
             }
 
-            case 0x0a: /* LDAX B */
-            case 0x1a: /* LDAX D */
-            {
-                const uint8_t rp = (opcode >> 4) & 1;
-                cpu->a = i8080_mem_read8(cpu, i8080_get_reg16(cpu, rp));
-                cycles += 7;
-                break;
-            }
-
-            case 0x06: /* MVI B, d8 */
-            case 0x0e: /* MVI C, d8 */
-            case 0x16: /* MVI D, d8 */
-            case 0x1e: /* MVI E, d8 */
-            case 0x26: /* MVI H, d8 */
-            case 0x2e: /* MVI L, d8 */
-            case 0x36: /* MVI M, d8 */
-            case 0x3e: /* MVI A, d8 */
-            {
-                const uint8_t dst = (opcode >> 3) & 7;
-                const uint8_t value = i8080_mem_read8(cpu, cpu->pc++);
-
-                if (dst == 6) {
-                    i8080_mem_write8(cpu, i8080_hl(cpu), value);
-                    cycles += 10;
-                } else {
-                    i8080_set_reg(cpu, dst, value);
-                    cycles += 7;
-                }
-                break;
-            }
-
-            case 0x07: /* RLC */ i8080_RLC(cpu); cycles += 4; break;
-            case 0x0f: /* RRC */ i8080_RRC(cpu); cycles += 4; break;
-            case 0x17: /* RAL */ i8080_RAL(cpu); cycles += 4; break;
-            case 0x1f: /* RAR */ i8080_RAR(cpu); cycles += 4; break;
-
-            case 0x09: /* DAD B */
-            case 0x19: /* DAD D */
-            case 0x29: /* DAD H */
             case 0x39: /* DAD SP */
             {
-                const uint8_t rp = (opcode >> 4) & 3;
-                i8080_DAD(cpu, i8080_get_reg16(cpu, rp));
-                cycles += 10;
+                const uint32_t r = (uint32_t)cpu->hl + cpu->sp;
+                cpu->hl = (uint16_t)r;
+                cpu->f = (uint8_t)((cpu->f & ~I8080_FLAG_CY) | (r >> 16));
+                cycles -= 10;
+                break;
+            }
+
+            /* ---- 8-bit INR, DCR, MVI (M split out) ---- */
+
+            case 0x04: case 0x0c: case 0x14: case 0x1c: /* INR r */
+            case 0x24: case 0x2c: case 0x3c:
+            {
+                const uint32_t idx = ((opcode >> 3) & 7u) ^ 1u;
+                const uint8_t old = cpu->r[idx];
+                const uint8_t val = (uint8_t)(old + 1u);
+                cpu->r[idx] = val;
+                cpu->f = (uint8_t)((cpu->f & I8080_FLAG_CY) | i8080_szp[val] | ((old ^ val) & I8080_FLAG_AC));
+                cycles -= 5;
+                break;
+            }
+
+            case 0x34: /* INR M */
+            {
+                const uint16_t hl = cpu->hl;
+                const uint8_t old = I8080_MEM_READ8(cpu, hl);
+                const uint8_t val = (uint8_t)(old + 1u);
+                cpu->f = (uint8_t)((cpu->f & I8080_FLAG_CY) | i8080_szp[val] | ((old ^ val) & I8080_FLAG_AC));
+                I8080_MEM_WRITE8(cpu, hl, val);
+                cycles -= 10;
+                break;
+            }
+
+            case 0x05: case 0x0d: case 0x15: case 0x1d: /* DCR r */
+            case 0x25: case 0x2d: case 0x3d:
+            {
+                const uint32_t idx = ((opcode >> 3) & 7u) ^ 1u;
+                const uint8_t old = cpu->r[idx];
+                const uint8_t val = (uint8_t)(old - 1u);
+                cpu->r[idx] = val;
+                cpu->f = (uint8_t)((cpu->f & I8080_FLAG_CY) | i8080_szp[val] | (~(old ^ val) & I8080_FLAG_AC));
+                cycles -= 5;
+                break;
+            }
+
+            case 0x35: /* DCR M */
+            {
+                const uint16_t hl = cpu->hl;
+                const uint8_t old = I8080_MEM_READ8(cpu, hl);
+                const uint8_t val = (uint8_t)(old - 1u);
+                cpu->f = (uint8_t)((cpu->f & I8080_FLAG_CY) | i8080_szp[val] | (~(old ^ val) & I8080_FLAG_AC));
+                I8080_MEM_WRITE8(cpu, hl, val);
+                cycles -= 10;
+                break;
+            }
+
+            case 0x06: case 0x0e: case 0x16: case 0x1e: /* MVI r, d8 */
+            case 0x26: case 0x2e: case 0x3e:
+                cpu->r[((opcode >> 3) & 7u) ^ 1u] = I8080_MEM_READ8(cpu, pc++);
+                cycles -= 7;
+                break;
+
+            case 0x36: /* MVI M, d8 */
+                I8080_MEM_WRITE8(cpu, cpu->hl, I8080_MEM_READ8(cpu, pc++));
+                cycles -= 10;
+                break;
+
+            /* ---- Rotates, DAA, CMA, carry, direct memory ---- */
+
+            case 0x07: /* RLC */
+            {
+                const uint8_t cy = cpu->a >> 7;
+                cpu->a = (uint8_t)((cpu->a << 1) | cy);
+                cpu->f = (uint8_t)((cpu->f & ~I8080_FLAG_CY) | cy);
+                cycles -= 4;
+                break;
+            }
+
+            case 0x0f: /* RRC */
+            {
+                const uint8_t cy = cpu->a & 1u;
+                cpu->a = (uint8_t)((cpu->a >> 1) | (cy << 7));
+                cpu->f = (uint8_t)((cpu->f & ~I8080_FLAG_CY) | cy);
+                cycles -= 4;
+                break;
+            }
+
+            case 0x17: /* RAL */
+            {
+                const uint8_t new_cy = cpu->a >> 7;
+                cpu->a = (uint8_t)((cpu->a << 1) | (cpu->f & I8080_FLAG_CY));
+                cpu->f = (uint8_t)((cpu->f & ~I8080_FLAG_CY) | new_cy);
+                cycles -= 4;
+                break;
+            }
+
+            case 0x1f: /* RAR */
+            {
+                const uint8_t new_cy = cpu->a & 1u;
+                cpu->a = (uint8_t)((cpu->a >> 1) | ((cpu->f & I8080_FLAG_CY) << 7));
+                cpu->f = (uint8_t)((cpu->f & ~I8080_FLAG_CY) | new_cy);
+                cycles -= 4;
                 break;
             }
 
             case 0x22: /* SHLD a16 */
             {
-                const uint16_t addr = i8080_read16_imm(cpu);
-                i8080_mem_write8(cpu, addr, cpu->l);
-                i8080_mem_write8(cpu, (uint16_t)(addr + 1), cpu->h);
-                cycles += 16;
+                const uint16_t addr = i8080_read16_imm(cpu, &pc);
+                I8080_MEM_WRITE8(cpu, addr, cpu->l);
+                I8080_MEM_WRITE8(cpu, (uint16_t)(addr + 1u), cpu->h);
+                cycles -= 16;
                 break;
             }
+
+            case 0x27: /* DAA */ i8080_DAA(cpu); cycles -= 4; break;
 
             case 0x2a: /* LHLD a16 */
             {
-                const uint16_t addr = i8080_read16_imm(cpu);
-                cpu->l = i8080_mem_read8(cpu, addr);
-                cpu->h = i8080_mem_read8(cpu, (uint16_t)(addr + 1));
-                cycles += 16;
+                const uint16_t addr = i8080_read16_imm(cpu, &pc);
+                cpu->l = I8080_MEM_READ8(cpu, addr);
+                cpu->h = I8080_MEM_READ8(cpu, (uint16_t)(addr + 1u));
+                cycles -= 16;
                 break;
             }
 
-            case 0x27: /* DAA */ i8080_DAA(cpu); cycles += 4; break;
-
-            case 0x2f: /* CMA */ cpu->a = ~cpu->a; cycles += 4; break;
+            case 0x2f: /* CMA */ cpu->a = (uint8_t)~cpu->a; cycles -= 4; break;
 
             case 0x32: /* STA a16 */
-            {
-                i8080_mem_write8(cpu, i8080_read16_imm(cpu), cpu->a);
-                cycles += 13;
+                I8080_MEM_WRITE8(cpu, i8080_read16_imm(cpu, &pc), cpu->a);
+                cycles -= 13;
                 break;
-            }
 
-            case 0x37: /* STC */ cpu->flags.cy = 1; cycles += 4; break;
-            case 0x3f: /* CMC */ cpu->flags.cy ^= 1u; cycles += 4; break;
+            case 0x37: /* STC */ cpu->f |= I8080_FLAG_CY; cycles -= 4; break;
 
             case 0x3a: /* LDA a16 */
-            {
-                cpu->a = i8080_mem_read8(cpu, i8080_read16_imm(cpu));
-                cycles += 13;
+                cpu->a = I8080_MEM_READ8(cpu, i8080_read16_imm(cpu, &pc));
+                cycles -= 13;
                 break;
-            }
 
-            case 0x01: /* LXI B, d16 */
-            case 0x11: /* LXI D, d16 */
-            case 0x21: /* LXI H, d16 */
-            case 0x31: /* LXI SP,d16 */
-            {
-                const uint8_t rp = (opcode >> 4) & 3;
-                i8080_set_reg16(cpu, rp, i8080_read16_imm(cpu));
-                cycles += 10;
+            case 0x3f: /* CMC */ cpu->f ^= I8080_FLAG_CY; cycles -= 4; break;
+
+            /* ---- 0x40..0x7F: MOV r,r / MOV r,M / MOV M,r / HLT ---- */
+
+            case 0x46: case 0x4e: case 0x56: case 0x5e: /* MOV r, M */
+            case 0x66: case 0x6e: case 0x7e:
+                cpu->r[((opcode >> 3) & 7u) ^ 1u] = I8080_MEM_READ8(cpu, cpu->hl);
+                cycles -= 7;
                 break;
-            }
 
-            case 0x03: /* INX B */
-            case 0x13: /* INX D */
-            case 0x23: /* INX H */
-            case 0x33: /* INX SP */
-            {
-                const uint8_t rp = (opcode >> 4) & 3;
-                i8080_set_reg16(cpu, rp, (uint16_t)(i8080_get_reg16(cpu, rp) + 1));
-                cycles += 5;
+            case 0x70: case 0x71: case 0x72: case 0x73: /* MOV M, r */
+            case 0x74: case 0x75: case 0x77:
+                I8080_MEM_WRITE8(cpu, cpu->hl, cpu->r[(opcode & 7u) ^ 1u]);
+                cycles -= 7;
                 break;
-            }
 
-            case 0x0b: /* DCX B */
-            case 0x1b: /* DCX D */
-            case 0x2b: /* DCX H */
-            case 0x3b: /* DCX SP */
-            {
-                const uint8_t rp = (opcode >> 4) & 3;
-                i8080_set_reg16(cpu, rp, (uint16_t)(i8080_get_reg16(cpu, rp) - 1));
-                cycles += 5;
+            case 0x76: /* HLT */
+                cpu->halted = 1;
+                cycles -= 7;
+                goto done;
+
+            case 0x40 ... 0x45: case 0x47:
+            case 0x48 ... 0x4d: case 0x4f:
+            case 0x50 ... 0x55: case 0x57:
+            case 0x58 ... 0x5d: case 0x5f:
+            case 0x60 ... 0x65: case 0x67:
+            case 0x68 ... 0x6d: case 0x6f:
+            case 0x78 ... 0x7d: case 0x7f: /* MOV r, r */
+                cpu->r[((opcode >> 3) & 7u) ^ 1u] = cpu->r[(opcode & 7u) ^ 1u];
+                cycles -= 5;
                 break;
-            }
 
-            case 0x04: case 0x0c: case 0x14: case 0x1c: /* INR r / INR M */
-            case 0x24: case 0x2c: case 0x34: case 0x3c:
-            {
-                const uint8_t r = (opcode >> 3) & 7;
-                const uint8_t value = i8080_INR(cpu, i8080_read_r8(cpu, r));
-                i8080_write_r8(cpu, r, value);
-                cycles += (r == 6) ? 10 : 5;
+            /* ---- 0x80..0xBF: ALU r / ALU M ---- */
+
+            case 0x86: case 0x8e: case 0x96: case 0x9e: /* ALU M */
+            case 0xa6: case 0xae: case 0xb6: case 0xbe:
+                i8080_alu(cpu, (opcode >> 3) & 7u, I8080_MEM_READ8(cpu, cpu->hl));
+                cycles -= 7;
                 break;
-            }
 
-            case 0x05: case 0x0d: case 0x15: case 0x1d: /* DCR r / DCR M */
-            case 0x25: case 0x2d: case 0x35: case 0x3d:
-            {
-                const uint8_t r = (opcode >> 3) & 7;
-                const uint8_t value = i8080_DCR(cpu, i8080_read_r8(cpu, r));
-                i8080_write_r8(cpu, r, value);
-                cycles += (r == 6) ? 10 : 5;
+            case 0x80 ... 0x85: case 0x87:
+            case 0x88 ... 0x8d: case 0x8f:
+            case 0x90 ... 0x95: case 0x97:
+            case 0x98 ... 0x9d: case 0x9f:
+            case 0xa0 ... 0xa5: case 0xa7:
+            case 0xa8 ... 0xad: case 0xaf:
+            case 0xb0 ... 0xb5: case 0xb7:
+            case 0xb8 ... 0xbd: case 0xbf: /* ALU r */
+                i8080_alu(cpu, (opcode >> 3) & 7u, cpu->r[(opcode & 7u) ^ 1u]);
+                cycles -= 4;
                 break;
-            }
 
-            case 0x40 ... 0x7f: /* MOV r,r / MOV r,M / MOV M,r / HLT */
-            {
-                if (opcode == 0x76) {
-                    cpu->halted = 1;
-                    cycles += 7;
-                    break;
+            /* ---- 0xC0..0xFF: Control flow, stack, I/O ---- */
+
+            case 0xc0: case 0xc8: case 0xd0: case 0xd8: /* Rcc */
+            case 0xe0: case 0xe8: case 0xf0: case 0xf8:
+                if (i8080_cond(cpu, opcode)) {
+                    pc = i8080_pop16(cpu);
+                    cycles -= 11;
+                } else {
+                    cycles -= 5;
                 }
-
-                const uint8_t dst = (opcode >> 3) & 7;
-                const uint8_t src = opcode & 7;
-
-                i8080_write_r8(cpu, dst, i8080_read_r8(cpu, src));
-
-                cycles += (dst == 6 || src == 6) ? 7 : 5;
                 break;
-            }
 
-            case 0x80 ... 0xbf: /* ADD/ADC/SUB/SBB/ANA/XRA/ORA/CMP r */
+            case 0xc1: case 0xd1: case 0xe1: /* POP B/D/H */
+                cpu->rp[(opcode >> 4) & 3u] = i8080_pop16(cpu);
+                cycles -= 10;
+                break;
+
+            case 0xf1: /* POP PSW */
             {
-                const uint8_t op = (opcode >> 3) & 7;
-                const uint8_t src = opcode & 7;
-                i8080_alu(cpu, op, i8080_read_r8(cpu, src));
-                cycles += (src == 6) ? 7 : 4;
+                const uint16_t psw = i8080_pop16(cpu);
+                cpu->a = (uint8_t)(psw >> 8);
+                cpu->f = (uint8_t)((psw & I8080_FLAG_MASK) | I8080_FLAG_1);
+                cycles -= 10;
                 break;
             }
+
+            case 0xc2: case 0xca: case 0xd2: case 0xda: /* Jcc */
+            case 0xe2: case 0xea: case 0xf2: case 0xfa:
+            {
+                const uint16_t addr = i8080_read16_imm(cpu, &pc);
+                if (i8080_cond(cpu, opcode)) pc = addr;
+                cycles -= 10;
+                break;
+            }
+
+            case 0xc3: case 0xcb: /* JMP (+ illegal) */
+                pc = i8080_read16_imm(cpu, &pc);
+                cycles -= 10;
+                break;
+
+            case 0xc4: case 0xcc: case 0xd4: case 0xdc: /* Ccc */
+            case 0xe4: case 0xec: case 0xf4: case 0xfc:
+            {
+                const uint16_t addr = i8080_read16_imm(cpu, &pc);
+                if (i8080_cond(cpu, opcode)) {
+                    i8080_push16(cpu, pc);
+                    pc = addr;
+                    cycles -= 17;
+                } else {
+                    cycles -= 11;
+                }
+                break;
+            }
+
+            case 0xc5: case 0xd5: case 0xe5: /* PUSH B/D/H */
+                i8080_push16(cpu, cpu->rp[(opcode >> 4) & 3u]);
+                cycles -= 11;
+                break;
+
+            case 0xf5: /* PUSH PSW */
+                i8080_push16(cpu, (uint16_t)(((uint16_t)cpu->a << 8) | cpu->f | I8080_FLAG_1));
+                cycles -= 11;
+                break;
 
             case 0xc6: case 0xce: case 0xd6: case 0xde: /* ADI/ACI/SUI/SBI */
             case 0xe6: case 0xee: case 0xf6: case 0xfe: /* ANI/XRI/ORI/CPI */
+                i8080_alu(cpu, (opcode >> 3) & 7u, I8080_MEM_READ8(cpu, pc++));
+                cycles -= 7;
+                break;
+
+            case 0xc7: case 0xcf: case 0xd7: case 0xdf: /* RST 0..7 */
+            case 0xe7: case 0xef: case 0xf7: case 0xff:
+                i8080_push16(cpu, pc);
+                pc = (uint16_t)(opcode & 0x38u);
+                cycles -= 11;
+                break;
+
+            case 0xc9: case 0xd9: /* RET (+ illegal) */
+                pc = i8080_pop16(cpu);
+                cycles -= 10;
+                break;
+
+            case 0xcd: case 0xdd: case 0xed: case 0xfd: /* CALL (+ illegal) */
             {
-                const uint8_t op = (opcode >> 3) & 7;
-                i8080_alu(cpu, op, i8080_mem_read8(cpu, cpu->pc++));
-                cycles += 7;
-                break;
-            }
-
-            case 0xc3: /* JMP addr */
-            case 0xcb: /* JMP addr (illegal alias) */
-                cpu->pc = i8080_read16_imm(cpu);
-                cycles += 10;
-                break;
-
-            case 0xc2: /* JNZ a16 */
-            case 0xca: /* JZ  a16 */
-            case 0xd2: /* JNC a16 */
-            case 0xda: /* JC  a16 */
-            case 0xe2: /* JPO a16 */
-            case 0xea: /* JPE a16 */
-            case 0xf2: /* JP  a16 */
-            case 0xfa: /* JM  a16 */
-            {
-                const uint16_t addr = i8080_read16_imm(cpu);
-                if (i8080_cond(cpu, opcode)) cpu->pc = addr;
-                cycles += 10;
-                break;
-            }
-
-            case 0xcd: /* CALL addr */
-            case 0xdd: /* CALL addr (illegal alias) */
-            case 0xed:
-            case 0xfd:
-            {
-                const uint16_t addr = i8080_read16_imm(cpu);
-                i8080_push16(cpu, cpu->pc);
-                cpu->pc = addr;
-                cycles += 17;
-                break;
-            }
-
-            case 0xc4: /* CNZ a16 */
-            case 0xcc: /* CZ  a16 */
-            case 0xd4: /* CNC a16 */
-            case 0xdc: /* CC  a16 */
-            case 0xe4: /* CPO a16 */
-            case 0xec: /* CPE a16 */
-            case 0xf4: /* CP  a16 */
-            case 0xfc: /* CM  a16 */
-            {
-                const uint16_t addr = i8080_read16_imm(cpu);
-                if (i8080_cond(cpu, opcode)) {
-                    i8080_push16(cpu, cpu->pc);
-                    cpu->pc = addr;
-                    cycles += 17;
-                } else {
-                    cycles += 11;
-                }
-                break;
-            }
-
-            case 0xc9: /* RET */
-            case 0xd9: /* RET (illegal alias) */
-                cpu->pc = i8080_pop16(cpu);
-                cycles += 10;
-                break;
-
-            case 0xc0: /* RNZ */
-            case 0xc8: /* RZ  */
-            case 0xd0: /* RNC */
-            case 0xd8: /* RC  */
-            case 0xe0: /* RPO */
-            case 0xe8: /* RPE */
-            case 0xf0: /* RP  */
-            case 0xf8: /* RM  */
-                if (i8080_cond(cpu, opcode)) {
-                    cpu->pc = i8080_pop16(cpu);
-                    cycles += 11;
-                } else {
-                    cycles += 5;
-                }
-                break;
-
-            case 0xc5: /* PUSH B */
-            case 0xd5: /* PUSH D */
-            case 0xe5: /* PUSH H */
-            case 0xf5: /* PUSH PSW */
-            {
-                const uint8_t rp = (opcode >> 4) & 3;
-                i8080_push16(cpu, i8080_get_rp_stack(cpu, rp));
-                cycles += 11;
-                break;
-            }
-
-            case 0xc1: /* POP B */
-            case 0xd1: /* POP D */
-            case 0xe1: /* POP H */
-            case 0xf1: /* POP PSW */
-            {
-                const uint8_t rp = (opcode >> 4) & 3;
-                i8080_set_rp_stack(cpu, rp, i8080_pop16(cpu));
-                cycles += 10;
-                break;
-            }
-
-            case 0xc7: /* RST 0 */
-            case 0xcf: /* RST 1 */
-            case 0xd7: /* RST 2 */
-            case 0xdf: /* RST 3 */
-            case 0xe7: /* RST 4 */
-            case 0xef: /* RST 5 */
-            case 0xf7: /* RST 6 */
-            case 0xff: /* RST 7 */
-                i8080_push16(cpu, cpu->pc);
-                cpu->pc = (uint16_t)(opcode & 0x38);
-                cycles += 11;
-                break;
-
-            case 0xe3: /* XTHL */
-            {
-                const uint8_t lo = i8080_mem_read8(cpu, cpu->sp);
-                const uint8_t hi = i8080_mem_read8(cpu, (uint16_t)(cpu->sp + 1));
-                i8080_mem_write8(cpu, cpu->sp, cpu->l);
-                i8080_mem_write8(cpu, (uint16_t)(cpu->sp + 1), cpu->h);
-                cpu->l = lo;
-                cpu->h = hi;
-                cycles += 18;
-                break;
-            }
-
-            case 0xe9: /* PCHL */
-                cpu->pc = i8080_hl(cpu);
-                cycles += 5;
-                break;
-
-            case 0xeb: /* XCHG */
-            {
-                const uint8_t h = cpu->h, l = cpu->l;
-                cpu->h = cpu->d; cpu->l = cpu->e;
-                cpu->d = h;      cpu->e = l;
-                cycles += 4;
-                break;
-            }
-
-            case 0xf9: /* SPHL */
-                cpu->sp = i8080_hl(cpu);
-                cycles += 5;
-                break;
-
-            case 0xf3: /* DI */
-                cpu->interrupt_enabled = 0;
-                cycles += 4;
-                break;
-
-            case 0xfb: /* EI */
-                cpu->interrupt_enabled = 1;
-                cycles += 4;
-                break;
-
-            case 0xdb: /* IN d8 */
-            {
-                const uint8_t port = i8080_mem_read8(cpu, cpu->pc++);
-                cpu->a = i8080_io_read8(cpu, port);
-                cycles += 10;
+                const uint16_t addr = i8080_read16_imm(cpu, &pc);
+                i8080_push16(cpu, pc);
+                pc = addr;
+                cycles -= 17;
                 break;
             }
 
             case 0xd3: /* OUT d8 */
             {
-                const uint8_t port = i8080_mem_read8(cpu, cpu->pc++);
-                i8080_io_write8(cpu, port, cpu->a);
-                cycles += 10;
+                const uint8_t port = I8080_MEM_READ8(cpu, pc++);
+                cpu->pc = pc;
+                I8080_IO_WRITE8(cpu, port, cpu->a);
+                cycles -= 10;
+                if (cpu->halted) goto done;
                 break;
             }
+
+            case 0xdb: /* IN d8 */
+            {
+                const uint8_t port = I8080_MEM_READ8(cpu, pc++);
+                cpu->pc = pc;
+                cpu->a = I8080_IO_READ8(cpu, port);
+                cycles -= 10;
+                if (cpu->halted) goto done;
+                break;
+            }
+
+            case 0xe3: /* XTHL */
+            {
+                const uint16_t sp = cpu->sp;
+                const uint8_t lo = I8080_MEM_READ8(cpu, sp);
+                const uint8_t hi = I8080_MEM_READ8(cpu, (uint16_t)(sp + 1u));
+                I8080_MEM_WRITE8(cpu, sp, cpu->l);
+                I8080_MEM_WRITE8(cpu, (uint16_t)(sp + 1u), cpu->h);
+                cpu->l = lo;
+                cpu->h = hi;
+                cycles -= 18;
+                break;
+            }
+
+            case 0xe9: /* PCHL */
+                pc = cpu->hl;
+                cycles -= 5;
+                break;
+
+            case 0xeb: /* XCHG */
+            {
+                const uint16_t tmp = cpu->hl;
+                cpu->hl = cpu->de;
+                cpu->de = tmp;
+                cycles -= 4;
+                break;
+            }
+
+            case 0xf3: /* DI */
+                cpu->interrupt_enabled = 0;
+                cycles -= 4;
+                break;
+
+            case 0xf9: /* SPHL */
+                cpu->sp = cpu->hl;
+                cycles -= 5;
+                break;
+
+            case 0xfb: /* EI */
+                cpu->interrupt_enabled = 1;
+                cycles -= 4;
+                break;
+
+            default:
+                I8080_UNREACHABLE();
         }
+    } while (cycles > 0);
 
-        if (cpu->halted) break;
+done:
+    cpu->pc = pc;
+    {
+        const int ran = max_cycles - cycles;
+        cpu->cycles += (I8080_CYCLES_T)ran;
+        return ran;
     }
-
-    cpu->cycles += cycles;
-
-    return cycles;
 }
 
 #endif
